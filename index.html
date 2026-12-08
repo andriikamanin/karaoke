@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Караоке">
+<meta name="theme-color" content="#14101f">
+<title>Караоке</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<section id="library" class="screen">
+  <header>
+    <h1>Караоке</h1>
+    <button id="addBtn" class="pill primary">+ Песня</button>
+  </header>
+  <ul id="songList" class="scroll"></ul>
+  <p id="empty" class="hint" hidden>Пока пусто. Нажмите «+ Песня», выберите файлы и вставьте текст.</p>
+</section>
+
+<section id="editor" class="screen" hidden>
+  <header>
+    <button id="cancelEdit" class="link">Отмена</button>
+    <h2 id="editorTitle">Новая песня</h2>
+    <button id="saveBtn" class="pill primary">Сохранить</button>
+  </header>
+  <form class="scroll" onsubmit="return false">
+    <label>Название
+      <input id="fTitle" type="text" autocomplete="off">
+    </label>
+    <label class="file">Минус
+      <span id="minusName">не выбран</span>
+      <input id="fMinus" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac">
+    </label>
+    <label class="file">Песня с голосом (необязательно)
+      <span id="origName">не выбрана</span>
+      <input id="fOrig" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac">
+    </label>
+    <label>Текст (по строке на фразу, можно в формате LRC)
+      <textarea id="fLyrics" rows="12"></textarea>
+    </label>
+    <button id="deleteBtn" type="button" class="link danger" hidden>Удалить песню</button>
+  </form>
+</section>
+
+<section id="player" class="screen" hidden>
+  <header>
+    <button id="backBtn" class="link">‹ Песни</button>
+    <h2 id="playerTitle"></h2>
+    <button id="editBtn" class="link">Изменить</button>
+  </header>
+  <div id="lyrics" class="scroll"></div>
+  <footer>
+    <div id="syncBar" hidden>
+      <button id="syncUndo" class="pill">Назад</button>
+      <button id="syncTap" class="pill primary">Строка пошла</button>
+      <button id="syncDone" class="pill">Готово</button>
+    </div>
+    <div class="row">
+      <span id="curTime" class="time">0:00</span>
+      <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Позиция">
+      <span id="durTime" class="time">0:00</span>
+    </div>
+    <div id="voiceRow" class="row">
+      <span>Голос</span>
+      <input id="voice" type="range" min="0" max="1" step="0.05" value="0" aria-label="Громкость голоса">
+    </div>
+    <div class="controls">
+      <button id="rewind" class="pill">−5 с</button>
+      <button id="playBtn" class="play" aria-label="Играть">▶</button>
+      <button id="syncBtn" class="pill">Разметить</button>
+    </div>
+  </footer>
+</section>
+
+<div id="busy" hidden>Загрузка…</div>
+
+<script src="app.js"></script>
+</body>
+</html>
