@@ -19,6 +19,15 @@
     <h1>Караоке</h1>
     <button id="addBtn" class="pill primary">+ Песня</button>
   </header>
+  <div id="installHint" class="card" hidden>
+    <b>Поставить на главный экран</b>
+    <ol>
+      <li>Откройте эту страницу в Safari.</li>
+      <li>Нажмите «Поделиться» (в новых iOS кнопка может быть внутри «•••»).</li>
+      <li>Выберите «На экран „Домой“», затем «Добавить».</li>
+    </ol>
+    <p>Песни добавляйте уже в приложении с иконки: у него своё хранилище.</p>
+  </div>
   <ul id="songList" class="scroll"></ul>
   <p id="empty" class="hint" hidden>Пока пусто. Нажмите «+ Песня», выберите файлы и вставьте текст.</p>
 </section>
@@ -61,6 +70,21 @@
       <button id="syncTap" class="pill primary">Строка пошла</button>
       <button id="syncDone" class="pill">Готово</button>
     </div>
+    <div id="takeBar" class="card" hidden>
+      <div class="row">
+        <span id="takeName"></span>
+        <button id="closeTake" class="link">Закрыть</button>
+      </div>
+      <div class="row">
+        <span>Мой голос</span>
+        <input id="takeVolume" type="range" min="0" max="4" step="0.1" aria-label="Громкость моего голоса">
+      </div>
+      <div class="row">
+        <span>Раньше / позже</span>
+        <!-- вправо = голос звучит позже -->
+        <input id="takeNudge" type="range" min="-0.5" max="0.5" step="0.02" dir="rtl" aria-label="Сдвиг голоса">
+      </div>
+    </div>
     <div class="row">
       <span id="curTime" class="time">0:00</span>
       <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Позиция">
@@ -75,7 +99,20 @@
       <button id="playBtn" class="play" aria-label="Играть">▶</button>
       <button id="syncBtn" class="pill">Разметить</button>
     </div>
+    <div class="recRow">
+      <button id="recBtn" class="pill rec">● Записать</button>
+      <button id="takesBtn" class="pill">Мои записи</button>
+    </div>
   </footer>
+</section>
+
+<section id="takes" class="screen sheet" hidden>
+  <header>
+    <h1>Записи</h1>
+    <button id="closeTakes" class="pill">Закрыть</button>
+  </header>
+  <ul id="takeList" class="scroll"></ul>
+  <p id="noTakes" class="hint" hidden>Записей пока нет. Наденьте наушники и нажмите «● Записать».</p>
 </section>
 
 <div id="busy" hidden>Загрузка…</div>

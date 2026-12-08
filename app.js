@@ -5,12 +5,19 @@ const $ = (id) => document.getElementById(id);
 // ---------- Хранилище (всё лежит на самом устройстве) ----------
 
 const dbReady = new Promise((resolve, reject) => {
-  const req = indexedDB.open('karaoke', 1);
-  req.onupgradeneeded = () => {
-    req.result.createObjectStore('songs', { keyPath: 'id' });
-    req.result.createObjectStore('audio'); // ключ: "<id>:minus" | "<id>:orig"
+  const req = indexedDB.open('karaoke', 2);
+  req.onupgradeneeded = (e) => {
+    const db = req.result;
+    if (e.oldVersion < 1) {
+      db.createObjectStore('songs', { keyPath: 'id' });
+      db.createObjectStore('audio'); // ключ: "<id>:minus" | "<id>:orig"
+    }
+    if (e.oldVersion < 2) db.createObjectStore('takes', { keyPath: 'id' }).createIndex('songId', 'songId');
   };
-  req.onsuccess = () => resolve(req.result);
+  req.onsuccess = () => {
+    req.result.onversionchange = () => req.result.close();
+    resolve(req.result);
+  };
   req.onerror = () => reject(req.error);
 });
 
@@ -27,6 +34,9 @@ async function tx(stores, mode, work) {
 const allSongs = () => tx('songs', 'readonly', (t) => t.objectStore('songs').getAll());
 const getAudio = (key) => tx('audio', 'readonly', (t) => t.objectStore('audio').get(key));
 const putSong = (song) => tx('songs', 'readwrite', (t) => { t.objectStore('songs').put(song); });
+const takesOf = (songId) => tx('takes', 'readonly', (t) => t.objectStore('takes').index('songId').getAll(songId));
+const putTake = (take) => tx('takes', 'readwrite', (t) => { t.objectStore('takes').put(take); });
+const deleteTake = (id) => tx('takes', 'readwrite', (t) => { t.objectStore('takes').delete(id); });
 
 // ---------- Текст ----------
 
@@ -51,6 +61,7 @@ function parseLyrics(raw) {
 
 function show(screen) {
   for (const id of ['library', 'editor', 'player']) $(id).hidden = id !== screen;
+  $('takes').hidden = true;
 }
 
 async function openLibrary() {
@@ -132,35 +143,44 @@ async function save() {
 }
 
 async function removeSong() {
-  if (!confirm(`Удалить «${editing.title}»?`)) return;
+  if (!confirm(`Удалить «${editing.title}» вместе с записями?`)) return;
   const id = editing.id;
-  await tx(['songs', 'audio'], 'readwrite', (t) => {
+  await tx(['songs', 'audio', 'takes'], 'readwrite', (t) => {
     t.objectStore('songs').delete(id);
     t.objectStore('audio').delete(id + ':minus');
     t.objectStore('audio').delete(id + ':orig');
+    const takes = t.objectStore('takes');
+    takes.index('songId').getAllKeys(id).onsuccess = (e) => e.target.result.forEach((key) => takes.delete(key));
   });
   await openLibrary();
 }
 
 // ---------- Звук ----------
-// Web Audio: обе дорожки стартуют сэмпл в сэмпл, а громкость на iOS
+// Web Audio: дорожки стартуют сэмпл в сэмпл, а громкость на iOS
 // регулируется только так (у <audio> она там не меняется).
 
 let ctx, gains;
-let tracks = {};
+let buffers = {}; // { minus, orig } текущей песни
+let tracks = {};  // что играет: имя -> { buffer, shift }
 let sources = [];
 let pos = 0, startedAt = 0, duration = 0;
 let playing = false;
 let wakeLock = null;
 
+// 'playback' играет и при переключателе «без звука», но не даёт микрофон
+function audioMode(type) {
+  if (navigator.audioSession) navigator.audioSession.type = type;
+}
+
 function ensureContext() {
+  audioMode('playback');
   if (ctx) return;
-  // Чтобы звук шёл и при выключенном переключателе «без звука»
-  if (navigator.audioSession) navigator.audioSession.type = 'playback';
   ctx = new (window.AudioContext || window.webkitAudioContext)();
-  gains = { minus: ctx.createGain(), orig: ctx.createGain() };
-  gains.minus.connect(ctx.destination);
-  gains.orig.connect(ctx.destination);
+  gains = {};
+  for (const name of ['minus', 'orig', 'mine']) {
+    gains[name] = ctx.createGain();
+    gains[name].connect(ctx.destination);
+  }
   ctx.onstatechange = () => { if (playing && ctx.state !== 'running') pause(); };
 }
 
@@ -176,12 +196,13 @@ async function play() {
   stopSources();
   if (pos >= duration) pos = 0;
   const when = ctx.currentTime + 0.03;
-  for (const [name, buffer] of Object.entries(tracks)) {
-    if (pos >= buffer.duration) continue;
+  for (const [name, { buffer, shift }] of Object.entries(tracks)) {
+    const offset = pos + shift; // место в файле, соответствующее позиции pos
+    if (offset >= buffer.duration) continue;
     const s = ctx.createBufferSource();
     s.buffer = buffer;
     s.connect(gains[name]);
-    s.start(when, pos);
+    s.start(when + Math.max(0, -offset), Math.max(0, offset));
     sources.push(s);
   }
   startedAt = when - pos;
@@ -193,6 +214,7 @@ async function play() {
 }
 
 function pause() {
+  if (rec) return void stopRecording(); // пауза во время записи завершает её
   if (playing) pos = Math.max(0, now());
   playing = false;
   stopSources();
@@ -203,6 +225,7 @@ function pause() {
 }
 
 function seek(t) {
+  if (rec) return;
   const wasPlaying = playing;
   pause();
   pos = Math.max(0, Math.min(t, duration));
@@ -210,10 +233,21 @@ function seek(t) {
 }
 
 function applyVoice() {
-  const v = tracks.orig ? +$('voice').value : 0;
+  if (take) {
+    gains.minus.gain.value = 1;
+    gains.orig.gain.value = 0;
+    gains.mine.gain.value = take.volume;
+    return;
+  }
+  const v = buffers.orig ? +$('voice').value : 0;
   // Оригинал уже содержит музыку, поэтому линейный переход держит её ровной
   gains.orig.gain.value = v;
   gains.minus.gain.value = 1 - v;
+}
+
+function useSongTracks() {
+  tracks = { minus: { buffer: buffers.minus, shift: 0 } };
+  if (buffers.orig) tracks.orig = { buffer: buffers.orig, shift: 0 };
 }
 
 // ---------- Плеер ----------
@@ -233,17 +267,20 @@ async function openPlayer(song) {
       return data && ctx.decodeAudioData(data);
     };
     const [minus, orig] = await Promise.all([decode('minus'), decode('orig')]);
-    tracks = orig ? { minus, orig } : { minus };
+    buffers = { minus, orig };
     current = song;
+    take = null;
+    useSongTracks();
     pos = 0;
-    duration = Math.max(...Object.values(tracks).map((b) => b.duration));
+    duration = Math.max(minus.duration, orig?.duration || 0);
     $('playerTitle').textContent = song.title;
     $('seek').max = duration;
     $('durTime').textContent = clock(duration);
-    $('voiceRow').hidden = !orig;
     $('voice').value = 0;
     applyVoice();
     endSync();
+    updateControls();
+    await countTakes();
     show('player');
     $('lyrics').scrollTop = 0;
     render();
@@ -252,6 +289,18 @@ async function openPlayer(song) {
   } finally {
     $('busy').hidden = true;
   }
+}
+
+function updateControls() {
+  const syncing = syncIndex != null;
+  $('voiceRow').hidden = !buffers.orig || !!take;
+  $('takeBar').hidden = !take;
+  $('syncBtn').disabled = syncing || !!rec || !!take;
+  $('recBtn').disabled = syncing;
+  $('recBtn').textContent = rec ? '■ Стоп' : '● Записать';
+  $('recBtn').classList.toggle('on', !!rec);
+  $('takesBtn').disabled = syncing || !!rec;
+  $('rewind').disabled = $('seek').disabled = !!rec;
 }
 
 function drawLyrics() {
@@ -315,7 +364,7 @@ function startSync() {
   syncIndex = 0;
   current.lines = current.lines.map((l) => ({ t: null, text: l.text }));
   $('syncBar').hidden = false;
-  $('syncBtn').disabled = true;
+  updateControls();
   drawLyrics();
   markSyncLine();
   play();
@@ -350,7 +399,7 @@ function undoSync() {
 function endSync() {
   syncIndex = null;
   $('syncBar').hidden = true;
-  $('syncBtn').disabled = false;
+  updateControls();
   drawLyrics();
 }
 
@@ -362,9 +411,228 @@ async function finishSync() {
   render();
 }
 
+// ---------- Запись голоса ----------
+
+let rec = null;    // идущая запись
+let take = null;   // прослушиваемая запись
+let arming = false;
+
+async function startRecording() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    return alert('Этот браузер не умеет записывать звук. Обновите iOS.');
+  }
+  if (arming) return;
+  arming = true;
+  closeTake();
+  pause();
+  const song = current;
+  let stream;
+  try {
+    audioMode('play-and-record');
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+    // Пока висел запрос микрофона, могли уйти с экрана
+    if ($('player').hidden || current !== song) throw null;
+    await ctx.resume();
+    const type = ['audio/mp4', 'audio/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+    const recorder = new MediaRecorder(stream, type ? { mimeType: type } : {});
+    const chunks = [];
+    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    await new Promise((resolve, reject) => {
+      recorder.onstart = resolve;
+      recorder.onerror = (e) => reject(e.error);
+      recorder.start();
+    });
+    const recordedFrom = ctx.currentTime;
+    pos = 0;
+    await play();
+    // Сколько секунд в начале файла прошло до старта музыки в наушниках
+    const delay = startedAt - recordedFrom + (ctx.outputLatency || 0);
+    rec = { recorder, stream, chunks, delay, songId: song.id };
+    updateControls();
+    render();
+  } catch (e) {
+    stream?.getTracks().forEach((t) => t.stop());
+    audioMode('playback');
+    if (e) alert('Не получилось включить микрофон: ' + (e.name === 'NotAllowedError' ? 'нет разрешения.' : e.message));
+  } finally {
+    arming = false;
+  }
+}
+
+async function stopRecording() {
+  const r = rec;
+  if (!r) return;
+  rec = null;
+  const length = now();
+  pause();
+  updateControls();
+  await new Promise((resolve) => { r.recorder.onstop = resolve; r.recorder.stop(); });
+  r.stream.getTracks().forEach((t) => t.stop());
+  audioMode('playback');
+  if (!r.chunks.length || length < 1) return;
+  try {
+    const data = await new Blob(r.chunks).arrayBuffer();
+    const id = String(Date.now());
+    await putTake({ id, songId: r.songId, data, delay: r.delay, nudge: 0, volume: 1.5, length });
+    navigator.storage?.persist?.();
+    await countTakes();
+    if (!$('player').hidden && current.id === r.songId) await openTakes();
+  } catch (e) {
+    alert('Не удалось сохранить запись: ' + (e?.message || e));
+  }
+}
+
+async function countTakes() {
+  const n = (await takesOf(current.id)).length;
+  $('takesBtn').textContent = n ? `Мои записи (${n})` : 'Мои записи';
+}
+
+function button(label, onclick, extra = '') {
+  const b = document.createElement('button');
+  b.className = 'pill ' + extra;
+  b.textContent = label;
+  b.onclick = () => onclick(b);
+  return b;
+}
+
+async function openTakes() {
+  pause();
+  const list = (await takesOf(current.id)).sort((a, b) => b.id - a.id);
+  $('takeList').replaceChildren(...list.map((item) => {
+    const li = document.createElement('li');
+    const name = document.createElement('div');
+    name.textContent = `${takeName(item)} · ${clock(item.length)}`;
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.append(
+      button('▶ Слушать', () => listen(item), 'primary'),
+      button('Отправить', (b) => share(item, b)),
+      button('Удалить', async () => {
+        if (!confirm('Удалить эту запись?')) return;
+        await deleteTake(item.id);
+        if (take?.id === item.id) closeTake();
+        await countTakes();
+        await openTakes();
+      }, 'danger'),
+    );
+    li.append(name, actions);
+    return li;
+  }));
+  $('noTakes').hidden = list.length > 0;
+  $('takes').hidden = false;
+}
+
+const takeName = (item) => new Date(+item.id).toLocaleString('ru', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+
+// decodeAudioData забирает буфер себе, поэтому отдаём копию
+const decodeTake = (item) => ctx.decodeAudioData(item.data.slice(0));
+
+async function listen(item) {
+  ctx.resume();
+  try {
+    const voice = await decodeTake(item);
+    pause();
+    take = item;
+    useSongTracks();
+    delete tracks.orig;
+    tracks.mine = { buffer: voice, shift: item.delay + item.nudge };
+    $('takeName').textContent = 'Запись: ' + takeName(item);
+    $('takeVolume').value = item.volume;
+    $('takeNudge').value = item.nudge;
+    applyVoice();
+    updateControls();
+    $('takes').hidden = true;
+    pos = 0;
+    await play();
+  } catch (e) {
+    alert('Не удалось открыть запись: ' + (e?.message || e));
+  }
+}
+
+function closeTake() {
+  if (!take) return;
+  pause();
+  take = null;
+  useSongTracks();
+  applyVoice();
+  updateControls();
+}
+
+// ---------- Сведение записи с минусом в один файл ----------
+
+async function mixTake(item) {
+  const voice = await decodeTake(item);
+  const minus = buffers.minus;
+  const shift = item.delay + item.nudge;
+  const seconds = Math.max(1, Math.min(minus.duration, voice.duration - shift));
+  const rate = minus.sampleRate;
+  const offline = new OfflineAudioContext(2, Math.ceil(seconds * rate), rate);
+  for (const [buffer, level, offset] of [[minus, 1, 0], [voice, item.volume, shift]]) {
+    const source = offline.createBufferSource();
+    const gain = offline.createGain();
+    gain.gain.value = level;
+    source.buffer = buffer;
+    source.connect(gain).connect(offline.destination);
+    source.start(Math.max(0, -offset), Math.max(0, offset));
+  }
+  return wav(await offline.startRendering());
+}
+
+function wav(audio) {
+  const channels = [audio.getChannelData(0), audio.getChannelData(1)];
+  let peak = 1;
+  for (const data of channels) for (const x of data) peak = Math.max(peak, Math.abs(x));
+  const size = audio.length * 4;
+  const view = new DataView(new ArrayBuffer(44 + size));
+  const tag = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  tag(0, 'RIFF'); view.setUint32(4, 36 + size, true); tag(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 2, true);
+  view.setUint32(24, audio.sampleRate, true); view.setUint32(28, audio.sampleRate * 4, true);
+  view.setUint16(32, 4, true); view.setUint16(34, 16, true);
+  tag(36, 'data'); view.setUint32(40, size, true);
+  for (let i = 0; i < audio.length; i++) {
+    for (let c = 0; c < 2; c++) view.setInt16(44 + i * 4 + c * 2, (channels[c][i] / peak) * 32767, true);
+  }
+  return view.buffer;
+}
+
+async function share(item, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Свожу…';
+  try {
+    const name = `${current.title} - мой голос.wav`.replace(/[\/\\:]/g, ' ');
+    const file = new File([await mixTake(item)], name, { type: 'audio/wav' });
+    const send = async () => {
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file] });
+      } else {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(file);
+        a.download = name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      }
+    };
+    // iOS открывает меню «Поделиться» только сразу после тапа,
+    // поэтому после сведения просим тапнуть ещё раз
+    btn.textContent = 'Файл готов ⤴';
+    btn.onclick = () => send().catch((e) => { if (e.name !== 'AbortError') alert(e.message); });
+  } catch (e) {
+    btn.textContent = 'Отправить';
+    alert('Не удалось свести запись: ' + (e?.message || e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function leavePlayer() {
+  await stopRecording();
   pause();
   if (syncIndex != null) await finishSync();
+  take = null;
+  buffers = {};
   tracks = {};
 }
 
@@ -385,13 +653,29 @@ $('syncBtn').onclick = startSync;
 $('syncTap').onclick = tapSync;
 $('syncUndo').onclick = undoSync;
 $('syncDone').onclick = () => { pause(); finishSync(); };
+$('recBtn').onclick = () => rec ? stopRecording() : startRecording();
+$('takesBtn').onclick = openTakes;
+$('closeTakes').onclick = () => { $('takes').hidden = true; };
+$('closeTake').onclick = closeTake;
+$('takeVolume').oninput = () => { take.volume = +$('takeVolume').value; applyVoice(); };
+$('takeVolume').onchange = () => putTake(take);
+$('takeNudge').onchange = () => {
+  take.nudge = +$('takeNudge').value;
+  tracks.mine.shift = take.delay + take.nudge;
+  putTake(take);
+  seek(now());
+};
 
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState === 'visible' && playing) {
+  if (document.visibilityState === 'hidden') return void stopRecording();
+  if (playing) {
     try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
     requestAnimationFrame(tick);
   }
 });
+
+// Подсказка про установку нужна, только пока открыто во вкладке браузера
+$('installHint').hidden = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 

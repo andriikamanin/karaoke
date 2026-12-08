@@ -59,4 +59,22 @@ footer { padding: 8px 16px 12px; }
 #syncBar { display: flex; gap: 8px; margin-bottom: 8px; }
 #syncTap { flex: 1; min-height: 60px; font-size: 19px; }
 
+.card { background: var(--card); border-radius: 14px; padding: 12px 16px; font-size: 15px; }
+#installHint { margin: 0 16px 12px; }
+#installHint ol { padding-left: 20px; margin: 6px 0; }
+#installHint p { color: var(--dim); }
+#takeBar { margin-bottom: 8px; }
+#takeBar .row > span:first-child { min-width: 112px; }
+#takeName { flex: 1; }
+
+.recRow { display: flex; justify-content: center; gap: 12px; margin-top: 10px; }
+.rec { color: #ff7b7b; }
+.rec.on { background: #ff5c5c; color: #fff; font-weight: 600; }
+
+.sheet { background: var(--bg); z-index: 5; }
+#takeList { list-style: none; padding: 0 16px; }
+#takeList li { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 10px; }
+#takeList .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#takeList .pill:not(.primary) { background: #322a4a; }
+
 #busy { position: fixed; inset: 0; display: grid; place-items: center; background: #000a; z-index: 10; }
