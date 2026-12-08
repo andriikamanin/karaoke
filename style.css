@@ -64,6 +64,7 @@ footer { padding: 8px 16px 12px; }
 #installHint ol { padding-left: 20px; margin: 6px 0; }
 #installHint p { color: var(--dim); }
 #takeBar { margin-bottom: 8px; }
+#takeBar .row { min-height: 36px; }
 #takeBar .row > span:first-child { min-width: 112px; }
 #takeName { flex: 1; }
 

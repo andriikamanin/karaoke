@@ -1,5 +1,5 @@
 // Офлайн: сначала отдаём из кэша, в фоне подтягиваем свежую версию.
-const CACHE = 'karaoke-v2';
+const CACHE = 'karaoke-v3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

@@ -159,7 +159,7 @@ async function removeSong() {
 // Web Audio: дорожки стартуют сэмпл в сэмпл, а громкость на iOS
 // регулируется только так (у <audio> она там не меняется).
 
-let ctx, gains;
+let ctx, gains, bus, master;
 let buffers = {}; // { minus, orig } текущей песни
 let tracks = {};  // что играет: имя -> { buffer, shift }
 let sources = [];
@@ -176,13 +176,42 @@ function ensureContext() {
   audioMode('playback');
   if (ctx) return;
   ctx = new (window.AudioContext || window.webkitAudioContext)();
-  gains = {};
-  for (const name of ['minus', 'orig', 'mine']) {
-    gains[name] = ctx.createGain();
-    gains[name].connect(ctx.destination);
-  }
+  ({ gains, bus, master } = mixer(ctx));
   ctx.onstatechange = () => { if (playing && ctx.state !== 'running') pause(); };
 }
+
+// Ограничитель: позволяет сильно прибавить громкость без хрипа
+function limiter(context, threshold) {
+  const node = context.createDynamicsCompressor();
+  node.threshold.value = threshold;
+  node.knee.value = 0;
+  node.ratio.value = 20;
+  node.attack.value = 0.003;
+  node.release.value = 0.15;
+  return node;
+}
+
+// Общая схема для прослушивания и для сведения в файл
+function mixer(context) {
+  const gains = {};
+  const bus = context.createGain();
+  const master = limiter(context, -3);
+  master.connect(context.destination);
+  for (const name of ['minus', 'orig', 'mine']) gains[name] = context.createGain();
+  gains.minus.connect(bus);
+  gains.orig.connect(bus);
+  gains.mine.connect(limiter(context, -8)).connect(bus);
+  bus.connect(context.destination);
+  return { gains, bus, master };
+}
+
+// Обычная песня идёт напрямую, запись — через общий ограничитель
+function route(node, target) {
+  node.disconnect();
+  node.connect(target);
+}
+
+const levels = (item) => ({ minus: item.minusVolume ?? 1, orig: item.origVolume ?? 0, mine: item.volume });
 
 const now = () => playing ? Math.min(ctx.currentTime - startedAt, duration) : pos;
 
@@ -233,10 +262,9 @@ function seek(t) {
 }
 
 function applyVoice() {
+  route(bus, take ? master : ctx.destination);
   if (take) {
-    gains.minus.gain.value = 1;
-    gains.orig.gain.value = 0;
-    gains.mine.gain.value = take.volume;
+    for (const [name, level] of Object.entries(levels(take))) gains[name].gain.value = level;
     return;
   }
   const v = buffers.orig ? +$('voice').value : 0;
@@ -526,8 +554,17 @@ async function openTakes() {
 
 const takeName = (item) => new Date(+item.id).toLocaleString('ru', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 
-// decodeAudioData забирает буфер себе, поэтому отдаём копию
-const decodeTake = (item) => ctx.decodeAudioData(item.data.slice(0));
+async function decodeTake(item) {
+  // decodeAudioData забирает буфер себе, поэтому отдаём копию
+  const buffer = await ctx.decodeAudioData(item.data.slice(0));
+  // Микрофон без автоусиления пишет тихо: подтягиваем пик записи почти к максимуму
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
+  let peak = 0;
+  for (const data of channels) for (const x of data) peak = Math.max(peak, Math.abs(x));
+  const boost = peak ? Math.min(10, 0.9 / peak) : 1;
+  if (boost > 1) for (const data of channels) for (let i = 0; i < data.length; i++) data[i] *= boost;
+  return buffer;
+}
 
 async function listen(item) {
   ctx.resume();
@@ -536,10 +573,12 @@ async function listen(item) {
     pause();
     take = item;
     useSongTracks();
-    delete tracks.orig;
     tracks.mine = { buffer: voice, shift: item.delay + item.nudge };
     $('takeName').textContent = 'Запись: ' + takeName(item);
     $('takeVolume').value = item.volume;
+    $('takeMinus').value = levels(item).minus;
+    $('takeOrig').value = levels(item).orig;
+    $('takeOrigRow').hidden = !buffers.orig;
     $('takeNudge').value = item.nudge;
     applyVoice();
     updateControls();
@@ -569,12 +608,16 @@ async function mixTake(item) {
   const seconds = Math.max(1, Math.min(minus.duration, voice.duration - shift));
   const rate = minus.sampleRate;
   const offline = new OfflineAudioContext(2, Math.ceil(seconds * rate), rate);
-  for (const [buffer, level, offset] of [[minus, 1, 0], [voice, item.volume, shift]]) {
+  const mix = mixer(offline);
+  route(mix.bus, mix.master);
+  const parts = { minus: [minus, 0], orig: [buffers.orig, 0], mine: [voice, shift] };
+  for (const [name, level] of Object.entries(levels(item))) {
+    const [buffer, offset] = parts[name];
+    if (!buffer || !level || offset >= buffer.duration) continue;
+    mix.gains[name].gain.value = level;
     const source = offline.createBufferSource();
-    const gain = offline.createGain();
-    gain.gain.value = level;
     source.buffer = buffer;
-    source.connect(gain).connect(offline.destination);
+    source.connect(mix.gains[name]);
     source.start(Math.max(0, -offset), Math.max(0, offset));
   }
   return wav(await offline.startRendering());
@@ -657,8 +700,10 @@ $('recBtn').onclick = () => rec ? stopRecording() : startRecording();
 $('takesBtn').onclick = openTakes;
 $('closeTakes').onclick = () => { $('takes').hidden = true; };
 $('closeTake').onclick = closeTake;
-$('takeVolume').oninput = () => { take.volume = +$('takeVolume').value; applyVoice(); };
-$('takeVolume').onchange = () => putTake(take);
+for (const [id, key] of [['takeVolume', 'volume'], ['takeMinus', 'minusVolume'], ['takeOrig', 'origVolume']]) {
+  $(id).oninput = () => { take[key] = +$(id).value; applyVoice(); };
+  $(id).onchange = () => putTake(take);
+}
 $('takeNudge').onchange = () => {
   take.nudge = +$('takeNudge').value;
   tracks.mine.shift = take.delay + take.nudge;
